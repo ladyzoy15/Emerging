@@ -97,7 +97,37 @@ def get_receipt(id):
         if not receipt:
             return jsonify({'error': 'Receipt not found'}), 404
 
-        return jsonify({'receipt': receipt.to_dict()}), 200
+        expense = Expense.query.filter_by(receipt_id=receipt.id, user_id=g.current_user_id).first()
+        extracted_data = None
+        if expense:
+            # Build read-only details using saved expense fields as source of truth (never overwrite manual edits)
+            ocr_extras = {}
+            if receipt.file_path and os.path.exists(receipt.file_path):
+                try:
+                    ocr_extras = ocr_service.process_receipt(receipt.file_path) or {}
+                except Exception:
+                    ocr_extras = {}
+            exp_dict = expense.to_dict()
+            extracted_data = {
+                **ocr_extras,
+                'merchant_name': exp_dict.get('merchant_name'),
+                'receipt_number': exp_dict.get('receipt_number'),
+                'receipt_date': exp_dict.get('receipt_date'),
+                'category': exp_dict.get('category'),
+                'total_amount': exp_dict.get('total_amount'),
+                'vat_amount': exp_dict.get('vat_amount'),
+                'vatable_sales': exp_dict.get('vatable_sales'),
+                'vat_exempt_sales': exp_dict.get('vat_exempt_sales'),
+                'non_vat_sales': exp_dict.get('non_vat_sales'),
+                'verification_status': exp_dict.get('verification_status'),
+            }
+
+        return jsonify({
+            'receipt': receipt.to_dict(),
+            'expense': expense.to_dict() if expense else None,
+            'expense_id': expense.id if expense else None,
+            'extracted_data': extracted_data
+        }), 200
 
     except Exception as e:
         return jsonify({'error': f'Failed to get receipt: {str(e)}'}), 500
@@ -144,8 +174,15 @@ def process_receipt(id):
         db.session.commit()
 
         try:
+            # Optional user-selected category / liquidation (e.g. Travel, House Expense)
+            body = request.get_json(silent=True) or {}
+            requested_category = (body.get('category') or '').strip()
+
             # Run OCR processing
             extracted_data = ocr_service.process_receipt(receipt.file_path)
+
+            if requested_category and requested_category.lower() != 'auto':
+                extracted_data['category'] = requested_category
 
             # Parse date if available
             receipt_date = None
@@ -213,30 +250,10 @@ def process_receipt(id):
 
 
 @receipts_bp.route('/<int:id>/file', methods=['GET'])
+@token_required
 def get_receipt_file(id):
     try:
-        # Check token if provided via Authorization header or query param
-        import jwt
-        token = None
-        auth_header = request.headers.get('Authorization', '')
-        if auth_header.startswith('Bearer '):
-            token = auth_header.split(' ')[1]
-        elif request.args.get('token'):
-            token = request.args.get('token')
-
-        user_id = None
-        if token:
-            try:
-                payload = jwt.decode(token, current_app.config['SECRET_KEY'], algorithms=['HS256'])
-                user_id = payload.get('user_id')
-            except Exception:
-                pass
-
-        if user_id:
-            receipt = Receipt.query.filter_by(id=id, user_id=user_id).first()
-        else:
-            receipt = Receipt.query.filter_by(id=id).first()
-
+        receipt = Receipt.query.filter_by(id=id, user_id=g.current_user_id).first()
         if not receipt:
             return jsonify({'error': 'Receipt not found'}), 404
 

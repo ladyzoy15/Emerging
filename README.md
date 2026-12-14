@@ -19,6 +19,6 @@ A modern web application built with React, Flask, and Docker for scanning receip
 ```bash
 docker compose up --build -d
 ```
-Open [http://localhost:5173](http://localhost:5173) in your browser.
+Open [http://localhost:8300](http://localhost:8300) in your browser.
 - **Email**: `demo@receiptai.com`
 - **Password**: `demo123`

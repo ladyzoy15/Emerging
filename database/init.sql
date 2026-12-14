@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS expenses (
 
 -- Default categories (user_id NULL = global defaults)
 INSERT INTO categories (user_id, category_name) VALUES
+(NULL, 'Travel'),
+(NULL, 'House Expense'),
 (NULL, 'Food and Meals'),
 (NULL, 'Transportation'),
 (NULL, 'Office Supplies'),

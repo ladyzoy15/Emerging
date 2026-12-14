@@ -110,6 +110,65 @@ def get_categories():
         return jsonify({'error': f'Failed to get categories: {str(e)}'}), 500
 
 
+@expenses_bp.route('/categories', methods=['POST'])
+@token_required
+def create_category():
+    try:
+        data = request.get_json(silent=True) or {}
+        category_name = (data.get('category_name') or '').strip()
+
+        if not category_name:
+            return jsonify({'error': 'Category name is required'}), 400
+        if len(category_name) > 100:
+            return jsonify({'error': 'Category name must be 100 characters or fewer'}), 400
+
+        # Check case-insensitive duplicate among global defaults or user's categories
+        existing = Category.query.filter(
+            or_(Category.user_id.is_(None), Category.user_id == g.current_user_id),
+            func.lower(Category.category_name) == category_name.lower()
+        ).first()
+
+        if existing:
+            return jsonify({
+                'message': 'Category already exists',
+                'category': existing.to_dict()
+            }), 200
+
+        new_cat = Category(user_id=g.current_user_id, category_name=category_name)
+        db.session.add(new_cat)
+        db.session.commit()
+
+        return jsonify({
+            'message': 'Category created successfully',
+            'category': new_cat.to_dict()
+        }), 201
+
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'error': f'Failed to create category: {str(e)}'}), 500
+
+
+@expenses_bp.route('/categories/<int:id>', methods=['DELETE'])
+@token_required
+def delete_category(id):
+    try:
+        cat = Category.query.filter_by(id=id).first()
+        if not cat:
+            return jsonify({'error': 'Category not found'}), 404
+        if cat.user_id is None:
+            return jsonify({'error': 'Default categories cannot be deleted'}), 403
+        if cat.user_id != g.current_user_id:
+            return jsonify({'error': 'Unauthorized'}), 403
+
+        db.session.delete(cat)
+        db.session.commit()
+        return jsonify({'message': 'Category deleted successfully'}), 200
+
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'error': f'Failed to delete category: {str(e)}'}), 500
+
+
 @expenses_bp.route('/export', methods=['GET'])
 @token_required
 def export_expenses_excel():
@@ -118,6 +177,7 @@ def export_expenses_excel():
         date_from = request.args.get('date_from', None)
         date_to = request.args.get('date_to', None)
         category = request.args.get('category', None)
+        search = request.args.get('search', None)
 
         query = Expense.query.filter_by(user_id=g.current_user_id)
 
@@ -137,6 +197,9 @@ def export_expenses_excel():
 
         if category:
             query = query.filter(Expense.category == category)
+
+        if search:
+            query = query.filter(Expense.merchant_name.ilike(f'%{search}%'))
 
         expenses = query.order_by(Expense.receipt_date.desc()).all()
         expense_dicts = [e.to_dict() for e in expenses]

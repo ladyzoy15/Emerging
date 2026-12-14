@@ -2,7 +2,7 @@ import re
 import os
 import random
 from datetime import datetime
-from PIL import Image
+from PIL import Image, ImageOps
 
 # Try importing pytesseract, but allow fallback if tesseract binary is not installed
 PYTESSERACT_AVAILABLE = False
@@ -63,10 +63,15 @@ def process_receipt(file_path):
 
         # Calculate / balance amounts if some are missing
         if result['total_amount'] is None:
-            if result['items']:
-                result['total_amount'] = round(sum(i.get('amount', 0) for i in result['items']), 2)
+            if result['subtotal']:
+                result['total_amount'] = round(max(result['subtotal'] - (result['discount_amount'] or 0), 0), 2)
             elif result['vatable_sales'] and result['vat_amount']:
-                result['total_amount'] = round(result['vatable_sales'] + result['vat_amount'], 2)
+                result['total_amount'] = round(
+                    result['vatable_sales'] + result['vat_amount'] + (result['vat_exempt_sales'] or 0) + (result['non_vat_sales'] or 0),
+                    2
+                )
+            elif result['items']:
+                result['total_amount'] = round(sum(i.get('amount', 0) for i in result['items']), 2)
             else:
                 result['total_amount'] = 350.00
 
@@ -152,7 +157,7 @@ def generate_fallback_receipt(file_path):
             ("Mercury Drug Corporation", "Fuente Osmeña Cir, Cebu City", "000-345-678-00034", "Other"),
             ("Dencio's Sari-Sari Store & Supplies", "Poblacion, Consolacion, Cebu", "432-876-123-00000", "Food and Meals")
         ]
-        chosen_store, addr, tin, cat = random.choice(stores)
+        store, addr, tin, cat = random.choice(stores)
         items = [
             {'description': 'Mineral Water 500ml', 'quantity': 2, 'unit_price': 22.00, 'amount': 44.00},
             {'description': 'San Miguel Pale Pilsen Can 330ml', 'quantity': 2, 'unit_price': 65.00, 'amount': 130.00},
@@ -213,21 +218,47 @@ def extract_text(file_path):
             return ''
     else:
         try:
-            img = Image.open(file_path)
+            img = ImageOps.exif_transpose(Image.open(file_path))
+            if img.width < 900:
+                img = ImageOps.autocontrast(img.convert('L')).resize((img.width * 2, img.height * 2))
             return pytesseract.image_to_string(img)
         except Exception:
             return ''
 
 
+def _clean_merchant_line(line):
+    """Strip leading/trailing OCR icon noise (e.g. 'mw: LUXE TRANS', '. PureMart i')."""
+    cleaned = re.sub(r'^[^A-Za-z0-9]+', '', line).strip()
+    cleaned = re.sub(r'^[a-z]{1,3}[:;|.\-]?\s+(?=[A-Z0-9])', '', cleaned).strip()
+    cleaned = re.sub(r'\s+[a-z]{1,2}$', '', cleaned).strip()
+    cleaned = re.sub(r'[^A-Za-z0-9\s&\'\-\.\,]+$', '', cleaned).strip()
+    return cleaned
+
+
+def _is_plausible_merchant(line):
+    if len(line) < 3:
+        return False
+    if re.match(r'^[\d\s\-\/\.\,\:\$\₱]+$', line):
+        return False
+    # Reject all-lowercase lines or gibberish tokens >= 16 chars (e.g. border/marble OCR noise)
+    if not any(c.isupper() for c in line):
+        return False
+    words = re.findall(r'[A-Za-z]+', line)
+    if not words or any(len(w) >= 16 for w in words):
+        return False
+    return True
+
+
 def extract_merchant(text):
-    """Extract merchant name."""
+    """Extract merchant / store name."""
     lines = [l.strip() for l in text.split('\n') if l.strip()]
     skip_words = ['receipt', 'invoice', 'official', 'sales', 'tax', 'date', 'time',
-                  'cashier', 'tel', 'phone', 'fax', 'address', 'tin', 'welcome', 'bir']
-    for line in lines[:5]:
-        if len(line) > 2 and not any(w in line.lower() for w in skip_words):
-            if not re.match(r'^[\d\s\-\/\.\,\:\$\₱]+$', line):
-                return line[:100]
+                  'cashier', 'tel', 'phone', 'fax', 'address', 'tin', 'welcome', 'bir',
+                  'bus ticket', 'ticket no']
+    for line in lines[:8]:
+        cleaned_line = _clean_merchant_line(line)
+        if _is_plausible_merchant(cleaned_line) and not any(w in cleaned_line.lower() for w in skip_words):
+            return cleaned_line[:100]
     return "Philippine Merchant / Store"
 
 
@@ -257,24 +288,45 @@ def extract_cashier(text):
     return "Cashier 01"
 
 
+def _parse_date_string(raw_str):
+    # Normalize "Dec. 07, 2026", "Nov.28,2026", "28-Nov-2026", "2026/11/28"
+    date_str = re.sub(r'\b([A-Za-z]{3,})\.\s*', r'\1 ', raw_str)
+    date_str = date_str.replace(',', ' ').strip()
+    date_str = re.sub(r'\s+', ' ', date_str)
+    formats = [
+        '%m/%d/%Y', '%d/%m/%Y', '%Y-%m-%d', '%Y/%m/%d',
+        '%m-%d-%Y', '%d-%m-%Y', '%m.%d.%Y', '%d.%m.%Y',
+        '%m/%d/%y', '%d/%m/%y', '%m-%d-%y', '%d-%m-%y',
+        '%B %d %Y', '%b %d %Y', '%d %B %Y', '%d %b %Y',
+        '%d-%B-%Y', '%d-%b-%Y',
+    ]
+    for fmt in formats:
+        try:
+            return datetime.strptime(date_str, fmt).strftime('%Y-%m-%d')
+        except ValueError:
+            continue
+    return None
+
+
 def extract_date(text):
     patterns = [
-        r'(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4})',
         r'(\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2})',
-        r'((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4})',
-        r'(\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{4})',
+        r'(\d{1,2}[\/\-\.]\d{1,2}[\/\-\.]\d{2,4})',
+        r'((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s*\d{1,2},?\s*\d{4})',
+        r'(\d{1,2}[\s\-]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?[\s\-]+\d{4})',
     ]
-    for pattern in patterns:
-        match = re.search(pattern, text, re.IGNORECASE)
-        if match:
-            date_str = match.group(1)
-            for fmt in ['%m/%d/%Y', '%d/%m/%Y', '%Y-%m-%d', '%m-%d-%Y', '%d-%m-%Y',
-                         '%m/%d/%y', '%d/%m/%y', '%B %d, %Y', '%b %d, %Y', '%d %B %Y', '%d %b %Y']:
-                try:
-                    return datetime.strptime(date_str.replace(',', '').strip(), fmt).strftime('%Y-%m-%d')
-                except ValueError:
-                    continue
-            return date_str
+    lines = [l.strip() for l in text.split('\n') if l.strip()]
+    # First pass: check lines explicitly labeled as Date / Issued
+    date_lines = [l for l in lines if re.search(r'\b(?:date|issued|txn\s*date|trans\s*date)\b', l, re.IGNORECASE)]
+    for search_text in ['\n'.join(date_lines), text]:
+        if not search_text:
+            continue
+        for pattern in patterns:
+            match = re.search(pattern, search_text, re.IGNORECASE)
+            if match:
+                parsed = _parse_date_string(match.group(1))
+                if parsed:
+                    return parsed
     return datetime.now().strftime('%Y-%m-%d')
 
 
@@ -287,8 +339,9 @@ def extract_time(text):
 
 def extract_receipt_number(text):
     patterns = [
-        r'(?:receipt|invoice|or|transaction|ref|reference|no|number|#)\s*[:#]?\s*([A-Z0-9\-]{3,20})',
-        r'(?:OR|SI|DR|CR)\s*(?:No\.?|#)\s*[:.]?\s*([A-Z0-9\-]{3,20})',
+        r'\b(?:receipt|invoice|ticket|transaction|ref(?:erence)?)\s*(?:no\.?|number|#)?\s*[:#.]+\s*((?=[A-Z0-9\-]*\d)[A-Z0-9\-]{3,24})\b',
+        r'\b(?:OR|SI|DR|CR)\s*(?:No\.?|#)\s*[:#.]*\s*((?=[A-Z0-9\-]*\d)[A-Z0-9\-]{3,24})\b',
+        r'\b(?:receipt|invoice|ticket)\s*#\s*((?=[A-Z0-9\-]*\d)[A-Z0-9\-]{3,24})\b',
     ]
     for pattern in patterns:
         match = re.search(pattern, text, re.IGNORECASE)
@@ -301,24 +354,34 @@ def extract_line_items(text):
     """Extract individual line items from receipt."""
     items = []
     lines = text.split('\n')
-    item_pattern = re.compile(r'^(\d+)?\s*(.+?)\s+([₱\$]?\s*[\d,]+\.\d{2})$')
+    item_pattern = re.compile(
+        r'^(?:(\d+)|([dilI|]{1,2}))?\s*(.+?)\s+(?:[₱\$]?\s*([\d,]+\.\d{2})\s+)?([₱\$]?\s*[\d,]+\.\d{2})$'
+    )
 
     for line in lines:
         line = line.strip()
         if not line or len(line) < 4:
             continue
         # Skip summary lines
-        if any(w in line.lower() for w in ['total', 'subtotal', 'cash', 'change', 'vat', 'tendered', 'tax', 'discount']):
+        if any(w in line.lower() for w in ['total', 'subtotal', 'sub-total', 'cash', 'change', 'sukli', 'vat', 'tendered', 'tax', 'discount', 'amount paid', 'fare']):
             continue
         m = item_pattern.search(line)
         if m:
-            qty_str, desc, amt_str = m.groups()
+            qty_str, ocr_qty_noise, desc, unit_str, amt_str = m.groups()
+            desc_clean = desc.strip()
+            # If OCR misread qty '1' as 'dl'/'il'/'it', avoid stripping real words unless followed by capital letter
+            if ocr_qty_noise and not re.match(r'^[A-Z]', desc_clean):
+                desc_clean = f"{ocr_qty_noise} {desc_clean}".strip()
             qty = int(qty_str) if qty_str else 1
             amt = float(re.sub(r'[^\d.]', '', amt_str))
-            unit_price = round(amt / qty, 2)
-            if amt > 0 and len(desc.strip()) > 1:
+            unit_price = float(re.sub(r'[^\d.]', '', unit_str)) if unit_str else round(amt / qty, 2)
+            if not qty_str and unit_price > 0 and amt > unit_price:
+                approx_qty = round(amt / unit_price)
+                if abs(approx_qty * unit_price - amt) < 0.05:
+                    qty = approx_qty
+            if amt > 0 and len(desc_clean) > 1:
                 items.append({
-                    'description': desc.strip(),
+                    'description': desc_clean,
                     'quantity': qty,
                     'unit_price': unit_price,
                     'amount': amt
@@ -332,19 +395,51 @@ def extract_line_items(text):
     return items
 
 
-def extract_amount(text, keywords):
+def _extract_amounts_from_line(line):
+    """Extract monetary amounts from a single receipt line, ignoring percentages like 12%."""
+    cleaned = re.sub(r'\b\d+(?:\.\d+)?\s*%', ' ', line)
+    # Prefer numbers with decimal places (e.g. 1,234.56 or 461.00)
+    decimals = re.findall(r'(?:PHP|PhP|Php|₱|\$|P(?=\s*[\d,]))?\s*([\d,]+\.\d{2})\b', cleaned)
+    if decimals:
+        parsed = []
+        for raw in decimals:
+            try:
+                parsed.append(float(raw.replace(',', '')))
+            except ValueError:
+                continue
+        if parsed:
+            return parsed
+    # Fallback to explicit currency-prefixed integer amounts only (never match bare colons like Ticket No.: 2507843)
+    ints = re.findall(r'(?:PHP|PhP|Php|₱|\$)\s*([\d,]+)\b', cleaned)
+    parsed = []
+    for raw in ints:
+        try:
+            parsed.append(float(raw.replace(',', '')))
+        except ValueError:
+            continue
+    return parsed
+
+
+def extract_amount(text, keywords, exclude_line_terms=None):
+    """Extract a monetary amount matching any keyword using word boundaries line-by-line."""
+    lines = [l.strip() for l in text.split('\n') if l.strip()]
+    excludes = [t.lower() for t in (exclude_line_terms or [])]
+
     for keyword in keywords:
-        patterns = [
-            rf'{keyword}\s*[:\s]*[\₱\$]?\s*([\d,]+\.?\d*)',
-            rf'[\₱\$]\s*([\d,]+\.?\d*)\s*{keyword}',
-        ]
-        for pattern in patterns:
-            match = re.search(pattern, text, re.IGNORECASE)
-            if match:
-                try:
-                    return float(match.group(1).replace(',', ''))
-                except ValueError:
-                    continue
+        kw_pattern = re.compile(rf'\b{re.escape(keyword)}\b', re.IGNORECASE)
+        for line in lines:
+            lower_line = line.lower()
+            if excludes and any(ex in lower_line for ex in excludes):
+                continue
+            if kw_pattern.search(line):
+                # Look at text from keyword onwards first, then whole line
+                m = kw_pattern.search(line)
+                tail = line[m.end():]
+                amounts = _extract_amounts_from_line(tail)
+                if not amounts:
+                    amounts = _extract_amounts_from_line(line)
+                if amounts:
+                    return amounts[-1]
     return None
 
 
@@ -354,27 +449,71 @@ def extract_subtotal(text):
 
 
 def extract_discount(text):
-    amt = extract_amount(text, ['discount', 'pwd disc', 'senior disc', 'promo disc', 'less'])
+    amt = extract_amount(
+        text,
+        ['pwd discount', 'senior discount', 'promo discount', 'less discount', 'discount', 'pwd disc', 'senior disc', 'promo disc', 'less'],
+        exclude_line_terms=['total discount']
+    )
     return amt if amt is not None else 0.00
 
 
 def extract_total(text):
-    keywords = ['total amount', 'total due', 'grand total', 'amount due', 'total', 'balance due', 'amount tendered']
-    amount = extract_amount(text, keywords)
+    # Strictly match final receipt total lines and exclude subtotal, cash, change, VAT, and item counts
+    total_keywords = [
+        'grand total',
+        'total amount due',
+        'total due',
+        'amount due',
+        'net amount due',
+        'net amount',
+        'net total',
+        'total amount',
+        'total sales',
+        'balance due',
+        'total',
+        'total fare',
+        'fare',
+    ]
+    exclude_terms = [
+        'subtotal', 'sub-total', 'sub total',
+        'total items', 'total item', 'total qty', 'total quantity', 'total pcs',
+        'total discount', 'total savings',
+        'vatable', 'vat-exempt', 'vat exempt', 'non-vat', 'non vat', 'zero rated', 'zero-rated',
+        'cash', 'tendered', 'change', 'sukli', 'amount paid', 'payment'
+    ]
+    amount = extract_amount(text, total_keywords, exclude_line_terms=exclude_terms)
     if amount is not None:
         return amount
-    amounts = re.findall(r'[\₱\$]?\s*([\d,]+\.\d{2})', text)
-    if amounts:
-        try:
-            values = [float(a.replace(',', '')) for a in amounts]
-            return max(values)
-        except Exception:
-            pass
+
+    # Also support "FARE\n₱250.00" where label is on the preceding line
+    lines = [l.strip() for l in text.split('\n') if l.strip()]
+    for idx, line in enumerate(lines[:-1]):
+        if re.search(r'\b(?:grand total|total amount due|total due|amount due|total fare|fare|total)\b', line, re.IGNORECASE):
+            if not any(ex in line.lower() for ex in exclude_terms):
+                next_amounts = _extract_amounts_from_line(lines[idx + 1])
+                if next_amounts:
+                    return next_amounts[-1]
+
+    # Fallback: scan lines for decimal amounts while ignoring cash/change/subtotal/VAT/ID lines
+    skip_fallback = exclude_terms + [
+        'vat', 'tin', 'tel', 'phone', 'date', 'time', 'or#', 'si#', 'invoice',
+        'ticket', 'seat', 'receipt no', 'reference', 'ref no'
+    ]
+    candidate_values = []
+    for line in lines:
+        lower_line = line.lower()
+        if any(term in lower_line for term in skip_fallback):
+            continue
+        for val in _extract_amounts_from_line(line):
+            if val > 0:
+                candidate_values.append(val)
+    if candidate_values:
+        return max(candidate_values)
     return None
 
 
 def extract_vat(text):
-    return extract_amount(text, ['vat amount', 'vat 12%', 'value added tax', 'vat', '12% vat']) or 0.00
+    return extract_amount(text, ['vat amount', '12% vat', 'vat 12%', 'value added tax', 'vat'], exclude_line_terms=['vatable', 'vat-exempt', 'vat exempt', 'non-vat', 'non vat']) or 0.00
 
 
 def extract_vatable_sales(text):
@@ -401,39 +540,72 @@ def extract_payment_method(text):
 
 
 def extract_amount_tendered(text):
-    return extract_amount(text, ['tendered', 'cash tendered', 'amount tendered', 'cash']) or 0.00
+    return extract_amount(
+        text,
+        ['amount tendered', 'cash tendered', 'tendered', 'cash'],
+        exclude_line_terms=['cashier']
+    ) or 0.00
 
 
 def extract_change(text):
-    return extract_amount(text, ['change', 'sukli', 'change due']) or 0.00
+    return extract_amount(text, ['change due', 'change', 'sukli']) or 0.00
+
+
+def _has_keyword(text, keywords):
+    for kw in keywords:
+        if re.search(rf'\b{re.escape(kw)}\b', text, re.IGNORECASE):
+            return True
+    return False
 
 
 def categorize_expense(merchant, text):
     combined = ((merchant or '') + ' ' + (text or '')).lower()
+    travel_keywords = ['hotel', 'resort', 'inn', 'motel', 'pension house', 'airbnb', 'agoda',
+                       'expedia', 'accommodation', 'lodging', 'staycation', 'vacation',
+                       'tour package', 'travel agency', 'travel & tours', 'travel and tours',
+                       'check-in', 'check-out', 'room charge', 'room rate', 'suite', 'villa',
+                       'airline', 'cebu pacific', 'philippine airlines', 'airasia', 'flight',
+                       'boarding pass']
+    house_keywords = ['hardware', 'wilcon', 'ace hardware', 'handyman', 'citihardware',
+                      'cement', 'lumber', 'plywood', 'paint', 'tiles', 'plumbing', 'electrical',
+                      'construction', 'roofing', 'sand', 'gravel', 'hollow block', 'home depot',
+                      'furniture', 'appliance', 'house', 'renovation', 'carpentry', 'steel']
     food_keywords = ['restaurant', 'food', 'cafe', 'coffee', 'pizza', 'burger', 'meal', 'dining',
                      'jollibee', 'mcdo', 'mcdonald', 'starbucks', 'kfc', 'chowking', 'grocery',
-                     'supermarket', 'bakery', 'catering', 'kitchen', 'grill', 'bar', 'eatery']
-    transport_keywords = ['gas', 'fuel', 'petrol', 'grab', 'uber', 'taxi', 'parking', 'toll',
-                          'airline', 'travel', 'bus', 'train', 'fare', 'shell', 'petron', 'caltex']
+                     'supermarket', 'bakery', 'catering', 'kitchen', 'grill', 'bar', 'eatery',
+                     'puremart', 'mart', 'alfamart', '7-eleven', 'ministop', 'coca-cola', 'cola',
+                     'coke', 'chips', 'bread', 'mineral water', 'snack', 'beverage', 'drink',
+                     'rice', 'chicken', 'pork', 'beef', 'milk', 'juice', 'noodles']
+    transport_keywords = ['bus', 'bus ticket', 'bus company', 'passenger ticket', 'ferry', 'barko',
+                          'shipping', '2go', 'oceanjet', 'supercat', 'cokaliong', 'lite shipping',
+                          'trans-asia', 'montenegro', 'starlite', 'roro', 'seaport', 'terminal fee',
+                          'fare', 'regular fare', 'gas', 'fuel', 'petrol', 'gasoline', 'diesel',
+                          'grab', 'uber', 'taxi', 'jeepney', 'tricycle', 'parking', 'toll',
+                          'train', 'mrt', 'lrt', 'shell', 'petron', 'caltex']
     office_keywords = ['office', 'paper', 'ink', 'printer', 'stapler', 'pen', 'notebook',
                        'national bookstore', 'supplies', 'stationery']
-    utility_keywords = ['electric', 'water', 'internet', 'phone', 'meralco', 'pldt', 'globe',
-                        'smart', 'wifi', 'cable', 'utility', 'bill']
-    equipment_keywords = ['computer', 'laptop', 'monitor', 'keyboard', 'mouse', 'hardware',
+    utility_keywords = ['electric bill', 'electricity', 'water bill', 'water district', 'maynilad',
+                        'manila water', 'mcwd', 'primewater', 'internet', 'meralco', 'pldt',
+                        'globe telecom', 'smart telecom', 'smart bro', 'wifi', 'cable', 'utility']
+    equipment_keywords = ['computer', 'laptop', 'monitor', 'keyboard', 'mouse',
                           'machine', 'equipment', 'tool', 'device']
     professional_keywords = ['legal', 'accounting', 'consulting', 'lawyer', 'attorney',
-                             'professional', 'service', 'audit', 'advisory']
+                             'professional', 'audit', 'advisory']
 
-    if any(k in combined for k in food_keywords):
+    if _has_keyword(combined, travel_keywords):
+        return 'Travel'
+    elif _has_keyword(combined, house_keywords):
+        return 'House Expense'
+    elif _has_keyword(combined, food_keywords):
         return 'Food and Meals'
-    elif any(k in combined for k in transport_keywords):
+    elif _has_keyword(combined, transport_keywords):
         return 'Transportation'
-    elif any(k in combined for k in office_keywords):
+    elif _has_keyword(combined, office_keywords):
         return 'Office Supplies'
-    elif any(k in combined for k in utility_keywords):
+    elif _has_keyword(combined, utility_keywords):
         return 'Utilities'
-    elif any(k in combined for k in equipment_keywords):
+    elif _has_keyword(combined, equipment_keywords):
         return 'Equipment'
-    elif any(k in combined for k in professional_keywords):
+    elif _has_keyword(combined, professional_keywords):
         return 'Professional Services'
     return 'Other'

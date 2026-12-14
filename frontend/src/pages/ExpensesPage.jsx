@@ -20,12 +20,15 @@ import {
   updateExpense,
   deleteExpense,
   exportExpenses,
-  getCategories
+  getCategories,
+  createCategory
 } from '../services/api';
 
 export default function ExpensesPage() {
   const [expenses, setExpenses] = useState([]);
   const [categories, setCategories] = useState([
+    'Travel',
+    'House Expense',
     'Food and Meals',
     'Transportation',
     'Office Supplies',
@@ -34,6 +37,8 @@ export default function ExpensesPage() {
     'Professional Services',
     'Other'
   ]);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [showAddCategory, setShowAddCategory] = useState(false);
   const [loading, setLoading] = useState(true);
   const [totalCount, setTotalCount] = useState(0);
   const [page, setPage] = useState(1);
@@ -42,6 +47,7 @@ export default function ExpensesPage() {
 
   // Filters & Sorting
   const [search, setSearch] = useState('');
+  const [appliedSearch, setAppliedSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
@@ -63,7 +69,7 @@ export default function ExpensesPage() {
         sort_by: sortBy,
         sort_order: sortOrder
       };
-      if (search) params.search = search;
+      if (appliedSearch) params.search = appliedSearch;
       if (selectedCategory) params.category = selectedCategory;
       if (dateFrom) params.date_from = dateFrom;
       if (dateTo) params.date_to = dateTo;
@@ -97,12 +103,16 @@ export default function ExpensesPage() {
 
   useEffect(() => {
     fetchExpenseList();
-  }, [page, perPage, selectedCategory, dateFrom, dateTo, sortBy, sortOrder]);
+  }, [page, perPage, selectedCategory, dateFrom, dateTo, sortBy, sortOrder, appliedSearch]);
 
   const handleSearchSubmit = (e) => {
     e.preventDefault();
-    setPage(1);
-    fetchExpenseList();
+    if (page === 1 && appliedSearch === search) {
+      fetchExpenseList();
+    } else {
+      setPage(1);
+      setAppliedSearch(search);
+    }
   };
 
   const toggleSort = (col) => {
@@ -183,6 +193,29 @@ export default function ExpensesPage() {
     } catch (err) {
       console.error(err);
       setNotification({ type: 'error', text: 'Failed to save updates.' });
+    }
+  };
+
+  const handleAddCategory = async (e) => {
+    e.preventDefault();
+    const trimmed = newCategoryName.trim();
+    if (!trimmed) return;
+    try {
+      const res = await createCategory(trimmed);
+      const createdName = res.data?.category?.category_name || trimmed;
+      await fetchCats();
+      if (editingExpense) {
+        setEditFormData((prev) => ({ ...prev, category: createdName }));
+      } else {
+        setSelectedCategory(createdName);
+        setPage(1);
+      }
+      setNewCategoryName('');
+      setShowAddCategory(false);
+      setNotification({ type: 'success', text: `Category "${createdName}" added.` });
+    } catch (err) {
+      console.error(err);
+      setNotification({ type: 'error', text: err.response?.data?.error || 'Failed to add category.' });
     }
   };
 
@@ -292,21 +325,48 @@ export default function ExpensesPage() {
             />
           </div>
 
-          <div className="flex items-end">
+          <div className="flex items-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowAddCategory((prev) => !prev)}
+              className="flex-1 py-2 bg-amber-400/20 backdrop-blur border border-amber-400/40 text-amber-200 rounded-xl hover:bg-amber-400/30 font-semibold transition-all"
+            >
+              {showAddCategory ? 'Cancel' : '+ New Category'}
+            </button>
             <button
               onClick={() => {
                 setSearch('');
+                setAppliedSearch('');
                 setSelectedCategory('');
                 setDateFrom('');
                 setDateTo('');
                 setPage(1);
               }}
-              className="w-full py-2 bg-white/20 backdrop-blur border border-white/30 text-white/80 rounded-xl hover:bg-white/30 hover:text-white font-medium transition-all"
+              className="flex-1 py-2 bg-white/20 backdrop-blur border border-white/30 text-white/80 rounded-xl hover:bg-white/30 hover:text-white font-medium transition-all"
             >
               Reset Filters
             </button>
           </div>
         </div>
+
+        {showAddCategory && (
+          <form onSubmit={handleAddCategory} className="flex flex-col sm:flex-row gap-2 pt-2">
+            <input
+              type="text"
+              value={newCategoryName}
+              onChange={(e) => setNewCategoryName(e.target.value)}
+              placeholder="New liquidation category (e.g. Travel, House Expense)..."
+              className="flex-1 px-3 py-2 bg-white/20 backdrop-blur border border-white/30 rounded-xl text-xs text-white placeholder-white/50 focus:outline-none focus:ring-2 focus:ring-yellow-400/50"
+              required
+            />
+            <button
+              type="submit"
+              className="px-4 py-2 bg-amber-400 hover:bg-amber-300 text-slate-950 rounded-xl text-xs font-bold transition-colors"
+            >
+              Add Category
+            </button>
+          </form>
+        )}
       </div>
 
       {/* Main Expenses Table */}

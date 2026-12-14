@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Upload,
   Camera,
@@ -26,15 +27,22 @@ import {
   Percent,
   SwitchCamera,
   ArrowRight,
-  Check
+  Check,
+  Maximize2,
+  Minimize2,
+  FolderPlus,
+  Tag
 } from 'lucide-react';
 import {
   uploadReceipts,
   getReceipts,
+  getReceipt,
   deleteReceipt,
   processReceipt,
   getReceiptFileUrl,
-  updateExpense
+  updateExpense,
+  getCategories,
+  createCategory
 } from '../services/api';
 
 export default function ReceiptsPage() {
@@ -50,18 +58,84 @@ export default function ReceiptsPage() {
   const [activeReceiptDetails, setActiveReceiptDetails] = useState(null);
   const [isSavingDetails, setIsSavingDetails] = useState(false);
 
+  // Liquidation / Category state
+  const [categories, setCategories] = useState([
+    'Travel',
+    'House Expense',
+    'Food and Meals',
+    'Transportation',
+    'Office Supplies',
+    'Utilities',
+    'Equipment',
+    'Professional Services',
+    'Other'
+  ]);
+  const [selectedCategory, setSelectedCategory] = useState('auto');
+  const [showNewCategoryInput, setShowNewCategoryInput] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [creatingCategory, setCreatingCategory] = useState(false);
+
   // Camera Scanner State
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraFacing, setCameraFacing] = useState('environment');
   const [capturedPreview, setCapturedPreview] = useState(null);
   const [cameraError, setCameraError] = useState(null);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
   const videoRef = useRef(null);
+  const cameraContainerRef = useRef(null);
   const mediaStreamRef = useRef(null);
 
   // Format currency in Philippine Peso
   const formatPeso = (val) => {
     const num = Number(val) || 0;
     return `₱${num.toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  };
+
+  // Load categories (global + custom liquidation categories)
+  const fetchCategories = async () => {
+    try {
+      const res = await getCategories();
+      if (res.data?.categories) {
+        const names = res.data.categories
+          .map((c) => (typeof c === 'string' ? c : c.category_name))
+          .filter(Boolean);
+        if (names.length > 0) {
+          setCategories(names);
+        }
+      }
+    } catch (err) {
+      console.warn('Could not load categories:', err);
+    }
+  };
+
+  const handleCreateCategory = async (e, assignToActiveReceipt = false) => {
+    if (e) e.preventDefault();
+    const trimmed = newCategoryName.trim();
+    if (!trimmed) return;
+    setCreatingCategory(true);
+    try {
+      const res = await createCategory(trimmed);
+      const createdName = res.data?.category?.category_name || trimmed;
+      await fetchCategories();
+      setSelectedCategory(createdName);
+      if (assignToActiveReceipt && activeReceiptDetails) {
+        handleUpdateActiveField('category', createdName);
+      }
+      setNewCategoryName('');
+      setShowNewCategoryInput(false);
+      setMessage({
+        type: 'success',
+        text: `Added liquidation category "${createdName}".`
+      });
+    } catch (err) {
+      console.error(err);
+      setMessage({
+        type: 'error',
+        text: err.response?.data?.error || 'Failed to add category.'
+      });
+    } finally {
+      setCreatingCategory(false);
+    }
   };
 
   // Load user receipts
@@ -79,11 +153,37 @@ export default function ReceiptsPage() {
   };
 
   useEffect(() => {
+    fetchCategories();
     fetchReceipts();
     return () => {
       stopCamera();
     };
   }, []);
+
+  // Re-attach stream whenever camera view mounts or returns from preview (retake)
+  useEffect(() => {
+    if (cameraActive && !capturedPreview && mediaStreamRef.current && videoRef.current) {
+      videoRef.current.srcObject = mediaStreamRef.current;
+      videoRef.current.play().catch(() => {});
+    }
+  }, [cameraActive, capturedPreview]);
+
+  // Lock page scroll while full-screen camera is open & sync native fullscreen state
+  useEffect(() => {
+    if (cameraActive) {
+      document.body.style.overflow = 'hidden';
+    } else {
+      document.body.style.overflow = '';
+    }
+    const handleFsChange = () => {
+      setIsNativeFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', handleFsChange);
+    return () => {
+      document.body.style.overflow = '';
+      document.removeEventListener('fullscreenchange', handleFsChange);
+    };
+  }, [cameraActive]);
 
   // --- CAMERA SCANNER CONTROLS ---
   const startCamera = async (facing = cameraFacing) => {
@@ -109,7 +209,7 @@ export default function ReceiptsPage() {
       mediaStreamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
-        videoRef.current.play();
+        videoRef.current.play().catch(() => {});
       }
     } catch (err) {
       console.error('Camera access error:', err);
@@ -118,6 +218,9 @@ export default function ReceiptsPage() {
   };
 
   const stopCamera = () => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
     if (mediaStreamRef.current) {
       mediaStreamRef.current.getTracks().forEach((track) => track.stop());
       mediaStreamRef.current = null;
@@ -125,6 +228,19 @@ export default function ReceiptsPage() {
     setCameraActive(false);
     setCapturedPreview(null);
     setCameraError(null);
+    setIsNativeFullscreen(false);
+  };
+
+  const toggleNativeFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement && cameraContainerRef.current?.requestFullscreen) {
+        await cameraContainerRef.current.requestFullscreen();
+      } else if (document.fullscreenElement && document.exitFullscreen) {
+        await document.exitFullscreen();
+      }
+    } catch (err) {
+      console.warn('Native fullscreen not available:', err);
+    }
   };
 
   const toggleCameraFacing = () => {
@@ -157,9 +273,6 @@ export default function ReceiptsPage() {
 
   const retakePhoto = () => {
     setCapturedPreview(null);
-    if (videoRef.current && mediaStreamRef.current) {
-      videoRef.current.play();
-    }
   };
 
   // --- AUTOMATIC UPLOAD & IMMEDIATE PROCESSING ---
@@ -180,8 +293,12 @@ export default function ReceiptsPage() {
         throw new Error('Upload succeeded but receipt record is missing.');
       }
 
-      // 2. Immediately run OCR extraction
-      const processRes = await processReceipt(uploadedReceipt.id);
+      // 2. Immediately run OCR extraction (passing chosen liquidation category if selected)
+      const processPayload =
+        selectedCategory && selectedCategory !== 'auto'
+          ? { category: selectedCategory }
+          : {};
+      const processRes = await processReceipt(uploadedReceipt.id, processPayload);
       const extractedData = processRes.data.extracted_data || {};
       const expenseId = processRes.data.expense_id;
 
@@ -253,10 +370,23 @@ export default function ReceiptsPage() {
     }
   };
 
-  // View existing receipt details from library
+  // View existing receipt details from library (preserves saved edits; only runs OCR if not yet processed)
   const handleViewReceipt = async (rcpt) => {
     try {
       setUploadingAndProcessing(true);
+      if (rcpt.processing_status === 'completed') {
+        const res = await getReceipt(rcpt.id);
+        if (res.data?.expense && res.data?.extracted_data) {
+          setActiveReceiptDetails({
+            receipt_id: rcpt.id,
+            expense_id: res.data.expense_id,
+            filename: rcpt.original_filename,
+            imageUrl: getReceiptFileUrl(rcpt.id),
+            data: res.data.extracted_data
+          });
+          return;
+        }
+      }
       const res = await processReceipt(rcpt.id);
       setActiveReceiptDetails({
         receipt_id: rcpt.id,
@@ -265,9 +395,38 @@ export default function ReceiptsPage() {
         imageUrl: getReceiptFileUrl(rcpt.id),
         data: res.data.extracted_data || {}
       });
+      fetchReceipts();
     } catch (err) {
       console.error(err);
       setMessage({ type: 'error', text: 'Failed to load receipt details.' });
+    } finally {
+      setUploadingAndProcessing(false);
+    }
+  };
+
+  // Explicitly re-run OCR on the active receipt when requested
+  const handleRescanActiveReceipt = async () => {
+    if (!activeReceiptDetails?.receipt_id) return;
+    try {
+      setUploadingAndProcessing(true);
+      const processPayload =
+        selectedCategory && selectedCategory !== 'auto'
+          ? { category: selectedCategory }
+          : {};
+      const res = await processReceipt(activeReceiptDetails.receipt_id, processPayload);
+      setActiveReceiptDetails((prev) => ({
+        ...prev,
+        expense_id: res.data.expense_id,
+        data: res.data.extracted_data || {}
+      }));
+      setMessage({
+        type: 'success',
+        text: `Re-scanned receipt "${activeReceiptDetails.filename}".`
+      });
+      fetchReceipts();
+    } catch (err) {
+      console.error(err);
+      setMessage({ type: 'error', text: 'Failed to re-scan receipt.' });
     } finally {
       setUploadingAndProcessing(false);
     }
@@ -508,126 +667,166 @@ export default function ReceiptsPage() {
         </div>
       </div>
 
-      {/* LIVE CAMERA MODAL / SCANNER */}
-      {cameraActive && (
-        <div className="rounded-3xl bg-slate-900/90 backdrop-blur-2xl border border-amber-400/40 p-6 shadow-2xl space-y-4 text-white animate-fade-in">
-          <div className="flex items-center justify-between border-b border-white/10 pb-4">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-2xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-center text-amber-400">
-                <Video className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="font-bold text-lg text-white flex items-center gap-2">
-                  Live Camera Scanner
-                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-ping" />
-                </h3>
-                <p className="text-xs text-gray-400">
-                  Align your receipt inside the viewfinder box
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                onClick={toggleCameraFacing}
-                className="p-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-gray-200 border border-white/10 transition-colors"
-                title="Switch Camera"
-              >
-                <SwitchCamera className="w-5 h-5" />
-              </button>
-              <button
-                onClick={stopCamera}
-                className="p-2.5 rounded-xl bg-white/10 hover:bg-rose-500/30 text-gray-200 hover:text-rose-200 border border-white/10 transition-colors"
-                title="Close"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-          </div>
-
-          {cameraError ? (
-            <div className="p-8 text-center bg-rose-950/40 border border-rose-500/30 rounded-2xl text-rose-300">
-              <AlertCircle className="w-10 h-10 mx-auto mb-2 text-rose-400" />
-              <p className="font-semibold text-sm">{cameraError}</p>
-            </div>
-          ) : (
-            <div className="relative rounded-2xl overflow-hidden bg-black aspect-video sm:aspect-[4/3] max-h-[500px] flex items-center justify-center">
-              {!capturedPreview ? (
-                <>
-                  <video
-                    ref={videoRef}
-                    playsInline
-                    muted
-                    className="w-full h-full object-cover"
-                  />
-                  {/* Viewfinder overlay */}
-                  <div className="absolute inset-8 sm:inset-12 border-2 border-dashed border-amber-400/80 rounded-2xl pointer-events-none flex flex-col justify-between p-4 bg-amber-500/5">
-                    <div className="flex justify-between text-xs font-mono font-bold text-amber-300 bg-black/60 px-2.5 py-1 rounded backdrop-blur self-start">
-                      <span>[RESIBO] RECEIPT VIEWFINDER</span>
-                    </div>
-                    {/* Glowing scanner line animation */}
-                    <div className="w-full h-0.5 bg-gradient-to-r from-transparent via-amber-400 to-transparent shadow-[0_0_15px_#f59e0b] animate-pulse" />
-                    <div className="text-center text-xs text-amber-200/80 bg-black/50 py-1 rounded backdrop-blur">
-                      Ensure good lighting and all text is legible
-                    </div>
-                  </div>
-                </>
+      {/* FULL-SCREEN RESPONSIVE CAMERA SCANNER OVERLAY (CP, Tablet, Laptop) */}
+      {cameraActive &&
+        createPortal(
+          <div
+            ref={cameraContainerRef}
+            className="fixed inset-0 z-[9999] w-screen h-[100dvh] bg-black flex flex-col justify-between overflow-hidden select-none"
+          >
+            {/* Full-screen Video / Captured Image Layer */}
+            <div className="absolute inset-0 bg-black flex items-center justify-center">
+              {cameraError ? (
+                <div className="max-w-md mx-4 p-8 text-center bg-rose-950/70 backdrop-blur-xl border border-rose-500/40 rounded-3xl text-rose-200 z-10">
+                  <AlertCircle className="w-12 h-12 mx-auto mb-3 text-rose-400" />
+                  <p className="font-semibold text-sm sm:text-base">{cameraError}</p>
+                  <button
+                    onClick={stopCamera}
+                    className="mt-5 px-6 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-sm font-bold transition-colors"
+                  >
+                    Close Scanner
+                  </button>
+                </div>
+              ) : !capturedPreview ? (
+                <video
+                  ref={videoRef}
+                  playsInline
+                  autoPlay
+                  muted
+                  className="w-full h-full object-cover"
+                />
               ) : (
-                <div className="relative w-full h-full flex items-center justify-center bg-black">
+                <div className="relative w-full h-full flex items-center justify-center bg-black p-4">
                   <img
                     src={capturedPreview.previewUrl}
                     alt="Captured receipt"
-                    className="max-h-[500px] w-auto object-contain"
+                    className="max-h-full max-w-full object-contain rounded-xl"
                   />
-                  <div className="absolute top-4 left-4 bg-emerald-600/90 text-white text-xs px-3 py-1.5 rounded-full font-bold backdrop-blur flex items-center gap-1.5">
+                  <div className="absolute top-20 left-1/2 -translate-x-1/2 bg-emerald-600/90 text-white text-xs sm:text-sm px-4 py-1.5 rounded-full font-bold backdrop-blur flex items-center gap-1.5 shadow-lg">
                     <CheckCircle className="w-4 h-4" /> Photo Captured!
                   </div>
                 </div>
               )}
             </div>
-          )}
 
-          {/* Camera Buttons */}
-          {!cameraError && (
-            <div className="flex items-center justify-center gap-4 pt-2">
-              {!capturedPreview ? (
-                <button
-                  onClick={capturePhoto}
-                  className="inline-flex items-center gap-2 px-8 py-3.5 rounded-2xl font-extrabold text-base bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-xl shadow-amber-500/30 transition-transform active:scale-95"
-                >
-                  <Camera className="w-6 h-6" /> Capture Receipt
-                </button>
-              ) : (
-                <div className="flex items-center gap-3">
-                  <button
-                    onClick={retakePhoto}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold bg-white/10 hover:bg-white/20 text-white border border-white/20 transition-colors"
-                  >
-                    <RefreshCw className="w-4 h-4" /> Retake Photo
-                  </button>
-                  <button
-                    onClick={confirmCapturedPhoto}
-                    disabled={uploadingAndProcessing}
-                    className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl text-sm font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-lg shadow-emerald-500/25 transition-transform active:scale-95"
-                  >
-                    {uploadingAndProcessing ? (
-                      <>
-                        <RefreshCw className="w-4 h-4 animate-spin" /> Processing...
-                      </>
-                    ) : (
-                      <>
-                        <Check className="w-4 h-4" /> Use &amp; Extract Details
-                      </>
-                    )}
-                  </button>
+            {/* Floating Top HUD */}
+            <div className="relative z-20 flex flex-wrap items-center justify-between gap-2 px-4 sm:px-6 py-3 sm:py-4 bg-gradient-to-b from-black/80 via-black/40 to-transparent text-white">
+              <div className="flex items-center gap-2.5 sm:gap-3">
+                <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-400 backdrop-blur">
+                  <Video className="w-5 h-5" />
                 </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+                <div>
+                  <h3 className="font-bold text-sm sm:text-base text-white flex items-center gap-2">
+                    Live Camera Scanner
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
+                  </h3>
+                  <p className="text-[11px] sm:text-xs text-gray-300 hidden sm:block">
+                    Full-screen scanner • Select liquidation category before capture
+                  </p>
+                </div>
+              </div>
 
-      {/* DRAG-AND-DROP UPLOAD ZONE */}
+              <div className="flex items-center gap-2">
+                <select
+                  value={selectedCategory}
+                  onChange={(e) => setSelectedCategory(e.target.value)}
+                  title="Liquidation / Category"
+                  className="px-2.5 py-2 rounded-xl bg-black/70 text-amber-300 border border-amber-400/40 text-xs font-semibold backdrop-blur focus:outline-none max-w-[150px] sm:max-w-[200px]"
+                >
+                  <option value="auto">Auto-Detect (AI)</option>
+                  {categories.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  onClick={toggleNativeFullscreen}
+                  className="p-2.5 rounded-xl bg-black/60 hover:bg-white/20 text-white border border-white/20 backdrop-blur transition-colors"
+                  title={isNativeFullscreen ? 'Exit Browser Fullscreen' : 'Enter Browser Fullscreen'}
+                >
+                  {isNativeFullscreen ? <Minimize2 className="w-5 h-5" /> : <Maximize2 className="w-5 h-5" />}
+                </button>
+
+                <button
+                  onClick={toggleCameraFacing}
+                  className="p-2.5 rounded-xl bg-black/60 hover:bg-white/20 text-white border border-white/20 backdrop-blur transition-colors"
+                  title="Switch Camera"
+                >
+                  <SwitchCamera className="w-5 h-5" />
+                </button>
+
+                <button
+                  onClick={stopCamera}
+                  className="p-2.5 rounded-xl bg-black/60 hover:bg-rose-500/60 text-white border border-white/20 backdrop-blur transition-colors"
+                  title="Close Camera"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Full-Screen Yellow Viewfinder Box */}
+            {!cameraError && !capturedPreview && (
+              <div className="relative z-10 flex-1 mx-3 sm:mx-5 md:mx-6 my-1 sm:my-2 border-2 border-dashed border-amber-400/90 rounded-2xl sm:rounded-3xl pointer-events-none flex flex-col justify-between p-3 sm:p-5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] sm:text-xs font-mono font-bold text-amber-300 bg-black/70 px-3 py-1 rounded-lg backdrop-blur">
+                    [RESIBO] RECEIPT VIEWFINDER
+                  </span>
+                  <span className="text-[11px] sm:text-xs font-bold text-white bg-amber-500/30 border border-amber-400/50 px-2.5 py-1 rounded-lg backdrop-blur">
+                    {selectedCategory === 'auto' ? 'Auto Category' : selectedCategory}
+                  </span>
+                </div>
+                <div className="w-full h-0.5 bg-gradient-to-r from-transparent via-amber-400 to-transparent shadow-[0_0_18px_#f59e0b] animate-pulse" />
+                <div className="text-center text-[11px] sm:text-xs text-amber-100/90 bg-black/65 py-1.5 px-3 rounded-lg backdrop-blur self-center">
+                  Align your receipt inside the frame and ensure text is legible
+                </div>
+              </div>
+            )}
+
+            {/* Floating Bottom Shutter / Action Bar */}
+            {!cameraError && (
+              <div className="relative z-20 flex items-center justify-center gap-4 px-4 py-4 sm:py-5 bg-gradient-to-t from-black/85 via-black/50 to-transparent">
+                {!capturedPreview ? (
+                  <button
+                    onClick={capturePhoto}
+                    className="inline-flex items-center gap-2.5 px-8 py-3.5 sm:py-4 rounded-2xl font-extrabold text-sm sm:text-base bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-2xl shadow-amber-500/40 transition-transform active:scale-95"
+                  >
+                    <Camera className="w-6 h-6" /> Capture Receipt
+                  </button>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-center gap-3">
+                    <button
+                      onClick={retakePhoto}
+                      className="inline-flex items-center gap-2 px-5 py-3 rounded-xl text-sm font-semibold bg-white/15 hover:bg-white/25 text-white border border-white/25 backdrop-blur transition-colors"
+                    >
+                      <RefreshCw className="w-4 h-4" /> Retake Photo
+                    </button>
+                    <button
+                      onClick={confirmCapturedPhoto}
+                      disabled={uploadingAndProcessing}
+                      className="inline-flex items-center gap-2 px-6 py-3 rounded-xl text-sm font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-xl shadow-emerald-500/30 transition-transform active:scale-95"
+                    >
+                      {uploadingAndProcessing ? (
+                        <>
+                          <RefreshCw className="w-4 h-4 animate-spin" /> Processing...
+                        </>
+                      ) : (
+                        <>
+                          <Check className="w-4 h-4" /> Use &amp; Extract Details
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>,
+          document.body
+        )}
+
+      {/* DRAG-AND-DROP UPLOAD ZONE + LIQUIDATION CATEGORY SELECTOR */}
       <div className="rounded-3xl bg-white/70 dark:bg-slate-900/60 backdrop-blur-2xl border border-white/40 dark:border-white/10 shadow-xl p-6 sm:p-8 space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
@@ -638,7 +837,7 @@ export default function ReceiptsPage() {
               Drop or Upload Receipt
             </h2>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-gray-300 mt-1">
-              Select or drop a receipt image (JPG, PNG) or PDF. Details will automatically extract and open immediately!
+              Select a liquidation category (e.g. Travel, House Expense) then drop, upload, or scan your receipt.
             </p>
           </div>
 
@@ -651,6 +850,90 @@ export default function ReceiptsPage() {
               Open Camera Scanner
             </button>
           </div>
+        </div>
+
+        {/* Liquidation / Category Selector Bar */}
+        <div className="p-4 rounded-2xl bg-slate-900/5 dark:bg-white/5 border border-slate-200 dark:border-white/10 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Tag className="w-4 h-4 text-amber-500" />
+              <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-white">
+                Assign to Liquidation / Category
+              </span>
+              <span className="text-[11px] text-slate-500 dark:text-gray-400 hidden md:inline">
+                (e.g. Travel for trip food/hotel, House Expense for construction materials)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowNewCategoryInput((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-amber-500/20 text-amber-600 dark:text-amber-300 border border-amber-400/30 hover:bg-amber-500/30 transition-colors self-start sm:self-auto"
+            >
+              <FolderPlus className="w-3.5 h-3.5" />
+              {showNewCategoryInput ? 'Cancel' : '+ New Category / Liquidation'}
+            </button>
+          </div>
+
+          {/* Quick Pills + Select */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedCategory('auto')}
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all ${
+                selectedCategory === 'auto'
+                  ? 'bg-amber-400 text-slate-950 border-amber-400 shadow'
+                  : 'bg-white/60 dark:bg-white/10 text-slate-700 dark:text-gray-200 border-slate-300 dark:border-white/15 hover:border-amber-400/60'
+              }`}
+            >
+              Auto-Detect (AI)
+            </button>
+            {categories.slice(0, 6).map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setSelectedCategory(cat)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all ${
+                  selectedCategory === cat
+                    ? 'bg-amber-400 text-slate-950 border-amber-400 shadow'
+                    : 'bg-white/60 dark:bg-white/10 text-slate-700 dark:text-gray-200 border-slate-300 dark:border-white/15 hover:border-amber-400/60'
+                }`}
+              >
+                {cat}
+              </button>
+            ))}
+            <select
+              value={selectedCategory}
+              onChange={(e) => setSelectedCategory(e.target.value)}
+              className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-white dark:bg-slate-800 text-slate-800 dark:text-white border border-slate-300 dark:border-white/20 focus:outline-none focus:ring-2 focus:ring-amber-400/50"
+            >
+              <option value="auto">Auto-Detect (AI)</option>
+              {categories.map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {showNewCategoryInput && (
+            <form onSubmit={(e) => handleCreateCategory(e, false)} className="flex flex-col sm:flex-row gap-2 pt-1">
+              <input
+                type="text"
+                value={newCategoryName}
+                onChange={(e) => setNewCategoryName(e.target.value)}
+                placeholder="e.g. Travel, House Expense, Cebu Business Trip..."
+                className="flex-1 px-3 py-2 rounded-xl text-xs sm:text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-white border border-slate-300 dark:border-white/20 focus:outline-none focus:ring-2 focus:ring-amber-400/50"
+                required
+              />
+              <button
+                type="submit"
+                disabled={creatingCategory}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition-colors disabled:opacity-60"
+              >
+                {creatingCategory ? 'Saving...' : 'Save & Select'}
+              </button>
+            </form>
+          )}
         </div>
 
         {/* Drop Box */}
@@ -783,17 +1066,28 @@ export default function ReceiptsPage() {
                     />
                   </div>
 
-                  {/* Category */}
+                  {/* Category / Liquidation */}
                   <div>
                     <label className="text-slate-500 dark:text-gray-400 font-bold block mb-1">
-                      Category
+                      Liquidation / Category
                     </label>
-                    <input
-                      type="text"
-                      value={activeReceiptDetails.data?.category || 'Food and Meals'}
+                    <select
+                      value={activeReceiptDetails.data?.category || 'Other'}
                       onChange={(e) => handleUpdateActiveField('category', e.target.value)}
                       className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-white/20 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-semibold text-sm"
-                    />
+                    >
+                      {!categories.includes(activeReceiptDetails.data?.category) &&
+                        activeReceiptDetails.data?.category && (
+                          <option value={activeReceiptDetails.data.category}>
+                            {activeReceiptDetails.data.category}
+                          </option>
+                        )}
+                      {categories.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat}
+                        </option>
+                      ))}
+                    </select>
                   </div>
 
                   {/* Date */}
@@ -980,7 +1274,16 @@ export default function ReceiptsPage() {
               </div>
 
               {/* Save & Confirm Action */}
-              <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-200 dark:border-white/10">
+              <div className="flex flex-wrap items-center justify-end gap-3 pt-4 border-t border-slate-200 dark:border-white/10">
+                <button
+                  type="button"
+                  onClick={handleRescanActiveReceipt}
+                  disabled={uploadingAndProcessing || isSavingDetails}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold bg-amber-500/15 hover:bg-amber-500/25 text-amber-600 dark:text-amber-300 border border-amber-400/30 transition-colors disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${uploadingAndProcessing ? 'animate-spin' : ''}`} />
+                  Re-scan OCR
+                </button>
                 <button
                   onClick={() => setActiveReceiptDetails(null)}
                   className="px-5 py-2.5 rounded-xl text-xs font-semibold bg-white/10 hover:bg-white/20 text-slate-700 dark:text-gray-200 border border-slate-300 dark:border-white/20 transition-colors"

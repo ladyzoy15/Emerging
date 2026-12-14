@@ -113,6 +113,99 @@ def export_expenses(expenses, summary_data=None):
     return buffer
 
 
+def export_liquidation_report(liquidation_data):
+    wb = Workbook()
+
+    # Sheet 1: Liquidation Summary & Itemized Receipts
+    ws = wb.active
+    ws.title = 'Liquidation Report'
+
+    category_label = liquidation_data.get('category') or 'All Categories'
+    title = liquidation_data.get('title') or f'Resibo - Liquidation Report ({category_label})'
+    budget = liquidation_data.get('budget')
+    total_amount = liquidation_data.get('total_amount', 0)
+
+    ws.cell(row=1, column=1, value=title).font = Font(bold=True, size=14, color='1B2A4A')
+    ws.cell(row=2, column=1, value=f'Category / Purpose: {category_label}')
+    ws.cell(row=3, column=1, value=f'Generated: {datetime.now().strftime("%Y-%m-%d %H:%M")}')
+
+    summary_headers = ['Liquidation Summary', 'Amount / Value']
+    style_header_row(ws, summary_headers, row=5)
+
+    summary_rows = [
+        ('Total Liquidated Expenses', total_amount),
+        ('Total 12% Input VAT', liquidation_data.get('total_vat', 0)),
+        ('VATable Sales', liquidation_data.get('vatable_sales', 0)),
+        ('Total Receipt Items', liquidation_data.get('item_count', 0)),
+    ]
+    if budget is not None:
+        remaining = round(float(budget) - float(total_amount), 2)
+        summary_rows.insert(0, ('Cash Advance / Budget', float(budget)))
+        summary_rows.append(('Remaining / (For Reimbursement)', remaining))
+
+    for row_idx, (label, val) in enumerate(summary_rows, 6):
+        ws.cell(row=row_idx, column=1, value=label).border = CELL_BORDER
+        cell = ws.cell(row=row_idx, column=2, value=val)
+        cell.border = CELL_BORDER
+        if isinstance(val, (int, float)) and label != 'Total Receipt Items':
+            cell.number_format = '#,##0.00'
+            cell.alignment = Alignment(horizontal='right')
+
+    items_start_row = 6 + len(summary_rows) + 2
+    ws.cell(row=items_start_row - 1, column=1, value='Itemized Liquidation Receipts').font = Font(bold=True, size=12, color='1B2A4A')
+    item_headers = [
+        'Date', 'Receipt #', 'Merchant / Payee', 'Category',
+        'VATable Sales', '12% VAT', 'Total Amount', 'Status'
+    ]
+    style_header_row(ws, item_headers, row=items_start_row)
+
+    for idx, item in enumerate(liquidation_data.get('items', []), items_start_row + 1):
+        row_values = [
+            item.get('receipt_date') or '',
+            item.get('receipt_number') or '',
+            item.get('merchant_name') or '',
+            item.get('category') or 'Other',
+            item.get('vatable_sales', 0),
+            item.get('vat_amount', 0),
+            item.get('total_amount', 0),
+            item.get('verification_status') or 'unverified',
+        ]
+        for col_idx, val in enumerate(row_values, 1):
+            c = ws.cell(row=idx, column=col_idx, value=val)
+            c.border = CELL_BORDER
+            if col_idx in (5, 6, 7):
+                c.number_format = '#,##0.00'
+                c.alignment = Alignment(horizontal='right')
+
+    auto_adjust_width(ws)
+
+    # Sheet 2: Category Breakdown
+    groups = liquidation_data.get('groups', [])
+    if groups:
+        ws2 = wb.create_sheet('By Liquidation Category')
+        style_header_row(ws2, ['Category', 'Receipts', 'VATable Sales', '12% VAT', 'Total Amount'], row=1)
+        for idx, g in enumerate(groups, 2):
+            vals = [
+                g.get('category', 'Other'),
+                g.get('receipt_count', 0),
+                g.get('vatable_sales', 0),
+                g.get('vat_amount', 0),
+                g.get('total_amount', 0),
+            ]
+            for col_idx, val in enumerate(vals, 1):
+                c = ws2.cell(row=idx, column=col_idx, value=val)
+                c.border = CELL_BORDER
+                if col_idx >= 3:
+                    c.number_format = '#,##0.00'
+                    c.alignment = Alignment(horizontal='right')
+        auto_adjust_width(ws2)
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    buffer.seek(0)
+    return buffer
+
+
 def export_tax_summary(tax_data):
     wb = Workbook()
     ws = wb.active
@@ -141,6 +234,99 @@ def export_tax_summary(tax_data):
             cell.number_format = '#,##0.00'
 
     auto_adjust_width(ws)
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    buffer.seek(0)
+    return buffer
+
+
+def export_liquidation_report(liquidation_data):
+    wb = Workbook()
+
+    # Sheet 1: Liquidation Summary & Itemized Receipts
+    ws = wb.active
+    ws.title = 'Liquidation Report'
+
+    category_label = liquidation_data.get('category') or 'All Categories'
+    title = liquidation_data.get('title') or f'Resibo - Liquidation Report ({category_label})'
+    budget = liquidation_data.get('budget')
+    total_amount = liquidation_data.get('total_amount', 0)
+
+    ws.cell(row=1, column=1, value=title).font = Font(bold=True, size=14, color='1B2A4A')
+    ws.cell(row=2, column=1, value=f'Category / Purpose: {category_label}')
+    ws.cell(row=3, column=1, value=f'Generated: {datetime.now().strftime("%Y-%m-%d %H:%M")}')
+
+    summary_headers = ['Liquidation Summary', 'Amount / Value']
+    style_header_row(ws, summary_headers, row=5)
+
+    summary_rows = [
+        ('Total Liquidated Expenses', total_amount),
+        ('Total 12% Input VAT', liquidation_data.get('total_vat', 0)),
+        ('VATable Sales', liquidation_data.get('vatable_sales', 0)),
+        ('Total Receipt Items', liquidation_data.get('item_count', 0)),
+    ]
+    if budget is not None:
+        remaining = round(float(budget) - float(total_amount), 2)
+        summary_rows.insert(0, ('Cash Advance / Budget', float(budget)))
+        summary_rows.append(('Remaining / (For Reimbursement)', remaining))
+
+    for row_idx, (label, val) in enumerate(summary_rows, 6):
+        ws.cell(row=row_idx, column=1, value=label).border = CELL_BORDER
+        cell = ws.cell(row=row_idx, column=2, value=val)
+        cell.border = CELL_BORDER
+        if isinstance(val, (int, float)) and label != 'Total Receipt Items':
+            cell.number_format = '#,##0.00'
+            cell.alignment = Alignment(horizontal='right')
+
+    items_start_row = 6 + len(summary_rows) + 2
+    ws.cell(row=items_start_row - 1, column=1, value='Itemized Liquidation Receipts').font = Font(bold=True, size=12, color='1B2A4A')
+    item_headers = [
+        'Date', 'Receipt #', 'Merchant / Payee', 'Category',
+        'VATable Sales', '12% VAT', 'Total Amount', 'Status'
+    ]
+    style_header_row(ws, item_headers, row=items_start_row)
+
+    for idx, item in enumerate(liquidation_data.get('items', []), items_start_row + 1):
+        row_values = [
+            item.get('receipt_date') or '',
+            item.get('receipt_number') or '',
+            item.get('merchant_name') or '',
+            item.get('category') or 'Other',
+            item.get('vatable_sales', 0),
+            item.get('vat_amount', 0),
+            item.get('total_amount', 0),
+            item.get('verification_status') or 'unverified',
+        ]
+        for col_idx, val in enumerate(row_values, 1):
+            c = ws.cell(row=idx, column=col_idx, value=val)
+            c.border = CELL_BORDER
+            if col_idx in (5, 6, 7):
+                c.number_format = '#,##0.00'
+                c.alignment = Alignment(horizontal='right')
+
+    auto_adjust_width(ws)
+
+    # Sheet 2: Category Breakdown
+    groups = liquidation_data.get('groups', [])
+    if groups:
+        ws2 = wb.create_sheet('By Liquidation Category')
+        style_header_row(ws2, ['Category', 'Receipts', 'VATable Sales', '12% VAT', 'Total Amount'], row=1)
+        for idx, g in enumerate(groups, 2):
+            vals = [
+                g.get('category', 'Other'),
+                g.get('receipt_count', 0),
+                g.get('vatable_sales', 0),
+                g.get('vat_amount', 0),
+                g.get('total_amount', 0),
+            ]
+            for col_idx, val in enumerate(vals, 1):
+                c = ws2.cell(row=idx, column=col_idx, value=val)
+                c.border = CELL_BORDER
+                if col_idx >= 3:
+                    c.number_format = '#,##0.00'
+                    c.alignment = Alignment(horizontal='right')
+        auto_adjust_width(ws2)
 
     buffer = io.BytesIO()
     wb.save(buffer)
